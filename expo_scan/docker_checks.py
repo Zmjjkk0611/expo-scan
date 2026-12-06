@@ -109,11 +109,27 @@ def scan() -> tuple[list[Finding], list[str]]:
                     category="docker",
                 )
             )
+        user = (container.get("Config") or {}).get("User", "")
+        if user in ("", "0", "root", "0:0"):
+            findings.append(
+                Finding(
+                    code="EXPO-DOCKER-ROOT-USER",
+                    severity=Severity.LOW,
+                    target=f"docker:{name}",
+                    title="容器以 root 用户运行",
+                    evidence=f"Config.User={user or '(默认 root)'}",
+                    fix="在 Dockerfile 里 USER 非 root，并去掉多余 capability",
+                    category="docker",
+                )
+            )
         for mount in container.get("Mounts") or []:
             source = (mount.get("Source") or "").rstrip("/") or "/"
+            destination = (mount.get("Destination") or "").rstrip("/")
             key = source if source in DANGEROUS_MOUNTS else None
             if source == "/":
                 key = "/"
+            if key is None and destination == "/var/run/docker.sock":
+                key = "/var/run/docker.sock"
             if key is None:
                 continue
             code, severity, title = DANGEROUS_MOUNTS[key]

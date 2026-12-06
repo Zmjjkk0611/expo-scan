@@ -5,6 +5,7 @@ Expo-scan 只检查「你自己的资产」：默认只扫本机；
 """
 from __future__ import annotations
 
+import functools
 import ipaddress
 import socket
 from dataclasses import dataclass
@@ -40,6 +41,8 @@ def parse_target(spec: str) -> Target:
         return Target(host)
     if text.count(":") > 1:  # 裸 IPv6，不猜端口
         return Target(text)
+    if text.endswith(":"):
+        text = text[:-1]
     if ":" in text:
         host, _, port = text.rpartition(":")
         if port.isdigit():
@@ -57,24 +60,25 @@ def _parse_port(value: str) -> int:
     return port
 
 
-def resolve(host: str) -> list[str]:
-    """解析成 IP；失败时抛 TargetError。"""
+@functools.lru_cache(maxsize=256)
+def resolve(host: str) -> tuple[str, ...]:
+    """解析成 IP；失败时抛 TargetError。结果在单次运行内缓存。"""
     try:
-        return [str(ipaddress.ip_address(host))]
+        return (str(ipaddress.ip_address(host)),)
     except ValueError:
         pass
     try:
         infos = socket.getaddrinfo(host, None)
     except OSError as exc:
         raise TargetError(f"无法解析 {host}: {exc}") from exc
-    addresses = []
+    addresses: list[str] = []
     for info in infos:
         address = info[4][0]
         if address not in addresses:
             addresses.append(address)
     if not addresses:
         raise TargetError(f"无法解析 {host}")
-    return addresses
+    return tuple(addresses)
 
 
 def is_local(host: str) -> bool:

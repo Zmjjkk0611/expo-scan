@@ -81,9 +81,9 @@ class Report:
             counts[finding.severity.label] += 1
         return counts
 
-    def exit_code(self) -> int:
-        """有任何 HIGH/CRITICAL 就返回 1，方便接 CI。"""
-        return 1 if any(f.severity >= Severity.HIGH for f in self.findings) else 0
+    def exit_code(self, threshold: Severity = Severity.HIGH) -> int:
+        """有达到阈值（默认 HIGH）的发现就返回 1，方便接 CI。"""
+        return 1 if any(f.severity >= threshold for f in self.findings) else 0
 
     def to_dict(self) -> dict:
         return {

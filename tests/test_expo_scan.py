@@ -32,6 +32,10 @@ class TargetTests(unittest.TestCase):
         target = targets.parse_target("[::1]:9000")
         self.assertEqual((target.host, target.port), ("::1", 9000))
 
+    def test_trailing_colon(self):
+        target = targets.parse_target("host:")
+        self.assertEqual((target.host, target.port), ("host", None))
+
     def test_invalid_port(self):
         with self.assertRaises(targets.TargetError):
             targets.parse_target("host:99999")
@@ -68,6 +72,12 @@ class FindingsTests(unittest.TestCase):
     def test_severity_order_and_icon(self):
         self.assertGreater(Severity.CRITICAL, Severity.HIGH)
         self.assertEqual(Severity.CRITICAL.label, "CRITICAL")
+
+    def test_exit_code_threshold(self):
+        report = Report()
+        report.add(Finding("A", Severity.MEDIUM, "t", "m"))
+        self.assertEqual(report.exit_code(), 0)
+        self.assertEqual(report.exit_code(Severity.MEDIUM), 1)
 
     def test_report_counts_and_exit_code(self):
         report = Report(targets=["127.0.0.1"])
@@ -112,13 +122,64 @@ class HttpAnalysisTests(unittest.TestCase):
         from expo_scan.http_checks import analyze
 
         headers = {
+            "strict-transport-security": "max-age=31536000",
             "content-security-policy": "default-src 'self'",
             "x-frame-options": "DENY",
             "x-content-type-options": "nosniff",
             "referrer-policy": "no-referrer",
         }
-        findings = analyze("h:80", self._response(headers=headers), tls=False, port=80)
+        findings = analyze("h:443", self._response(headers=headers), tls=True, port=443)
         self.assertEqual(findings, [])
+
+    def test_http_without_redirect(self):
+        from expo_scan.http_checks import analyze
+
+        findings = analyze("h:80", self._response(headers={}), tls=False, port=80)
+        self.assertIn("EXPO-HTTP-NO-REDIRECT", {f.code for f in findings})
+
+    def test_http_redirect_is_clean(self):
+        from expo_scan.http_checks import analyze
+
+        headers = {"location": "https://h/"}
+        findings = analyze("h:80", self._response(status=301, headers=headers), tls=False, port=80)
+        self.assertNotIn("EXPO-HTTP-NO-REDIRECT", {f.code for f in findings})
+
+    def test_insecure_cookie(self):
+        from expo_scan.http_checks import HttpResponse, analyze
+
+        response = HttpResponse(
+            status=200,
+            headers={},
+            cookies=["session=abc; Path=/"],
+            body="",
+        )
+        findings = analyze("h:443", response, tls=True, port=443)
+        self.assertIn("EXPO-HTTP-COOKIE", {f.code for f in findings})
+
+    def test_cors_wildcard_with_credentials_is_high(self):
+        from expo_scan.http_checks import analyze
+
+        headers = {"access-control-allow-origin": "*", "access-control-allow-credentials": "true"}
+        findings = analyze("h:443", self._response(headers=headers), tls=True, port=443)
+        cors = [f for f in findings if f.code == "EXPO-HTTP-CORS"]
+        self.assertEqual(cors[0].severity, Severity.HIGH)
+
+    def test_deep_probe_uses_markers(self):
+        from expo_scan import http_checks
+
+        responses = {
+            "/.git/config": http_checks.HttpResponse(status=200, headers={}, body="[core]\n"),
+            "/.env": http_checks.HttpResponse(status=200, headers={}, body="SECRET=1\n"),
+            "/server-status": http_checks.HttpResponse(status=200, headers={}, body="<html>"),
+        }
+        with mock.patch.object(
+            http_checks, "fetch", side_effect=lambda *a, **k: responses.get(k.get("path"), http_checks.HttpResponse(status=404))
+        ):
+            findings = http_checks.probe_deep("h", 80, tls=False)
+        codes = {f.code for f in findings}
+        self.assertTrue(any("git" in code.lower() for code in codes))
+        self.assertTrue(any("env" in code.lower() for code in codes))
+        self.assertFalse(any("server-status" in code for code in codes))
 
     def test_directory_listing(self):
         from expo_scan.http_checks import analyze
@@ -171,6 +232,36 @@ class LocalListenerTests(unittest.TestCase):
         self.assertFalse(by_port[8081].wildcard)
         self.assertNotIn(22, by_port)  # 状态不是 LISTEN
 
+    def test_ipv6_decoding(self):
+        from expo_scan.local_exposure import _decode_address
+
+        self.assertEqual(_decode_address("00000000000000000000000001000000", True)[0], "::1")
+        self.assertTrue(_decode_address("00000000000000000000000000000000", True)[1])
+
+    def test_banner_grab(self):
+        import socket
+        import threading
+
+        from expo_scan.ports import grab_banner
+
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        port = server.getsockname()[1]
+
+        def serve():
+            conn, _ = server.accept()
+            conn.sendall(b"SSH-2.0-OpenSSH_9.0\r\n")
+            conn.close()
+            server.close()
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            self.assertIn("OpenSSH_9.0", grab_banner("127.0.0.1", port))
+        finally:
+            thread.join(timeout=2)
+
     def test_missing_proc_returns_empty(self):
         from expo_scan.local_exposure import listeners
 
@@ -211,6 +302,7 @@ class DockerTests(unittest.TestCase):
         self.assertIn("EXPO-DOCKER-HOSTNET", codes)
         self.assertIn("EXPO-DOCKER-PRIVILEGED", codes)
         self.assertIn("EXPO-DOCKER-SOCK", codes)
+        self.assertIn("EXPO-DOCKER-ROOT-USER", codes)
         self.assertIn("EXPO-DOCKER-ROOT", codes)
 
 

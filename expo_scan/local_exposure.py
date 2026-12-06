@@ -17,27 +17,25 @@ class LocalListener:
 
 
 def _decode_address(raw: str, ipv6: bool) -> tuple[str, bool]:
-    if ipv6:
-        chunks = [raw[i : i + 8] for i in range(0, 32, 8)]
-        parts = []
-        for chunk in chunks:
-            words = [chunk[i : i + 4] for i in range(0, 8, 4)]
-            for word in words:
-                parts.append(f"{(int(word, 16) & 0xFF):02x}{(int(word, 16) >> 8) & 0xFF:02x}")
-        packed = b"".join(bytes.fromhex(p) for p in parts)
-        try:
-            import ipaddress
+    import ipaddress
+    import struct
+    import sys
 
-            address = str(ipaddress.IPv6Address(packed))
-        except Exception:
-            address = raw
+    order = ">" if sys.byteorder == "big" else "<"
+    if ipv6:
+        raw = raw.zfill(32)
+        packed = b"".join(
+            struct.pack(order + "I", int(raw[index : index + 8], 16))
+            for index in range(0, 32, 8)
+        )
+        address = str(ipaddress.IPv6Address(packed))
         return address, address == "::"
 
     value = int(raw, 16)
     if value == 0:
         return "0.0.0.0", True
-    packed = struct.pack("<I", value)
-    address = ".".join(str(b) for b in packed)
+    packed = struct.pack(order + "I", value)
+    address = ".".join(str(byte) for byte in packed)
     return address, address == "0.0.0.0"
 
 
@@ -63,4 +61,4 @@ def listeners(path_root: Path = Path("/proc/net")) -> list[LocalListener]:
                 continue
             address, wildcard = _decode_address(raw_ip, ipv6)
             found.append(LocalListener(port=port, address=address, wildcard=wildcard))
-    return sorted(found, key=lambda item: (item.port, item.address))
+    return sorted(set(found), key=lambda item: (item.port, item.address))

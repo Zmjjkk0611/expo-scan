@@ -1,4 +1,4 @@
-"""TLS 检查：证书有效性、到期时间、协议版本。
+"""TLS 检查：证书有效性、到期时间、协议版本、弱加密套件。
 
 只做握手，不发送任何应用数据。
 """
@@ -13,6 +13,8 @@ from pathlib import Path
 
 from .findings import Finding, Severity
 
+WEAK_CIPHER_MARKERS = ("RC4", "3DES", "DES_", "_DES", "EXPORT", "MD5", "NULL")
+
 
 @dataclass
 class TlsInfo:
@@ -22,28 +24,6 @@ class TlsInfo:
     days_left: int | None = None
     verified: bool = False
     errors: list[str] | None = None
-
-
-def _decode_cert(host: str, port: int, timeout: float) -> dict:
-    """用 CERT_NONE 再连一次，取证书并解码（只读）。"""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
-    with socket.create_connection((host, port), timeout=timeout) as raw:
-        with context.wrap_socket(raw, server_hostname=host) as tls:
-            der = tls.getpeercert(binary_form=True)
-    if not der:
-        return {}
-    pem = ssl.DER_cert_to_PEM_cert(der)
-    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False, encoding="ascii") as handle:
-        handle.write(pem)
-        path = handle.name
-    try:
-        return ssl._ssl._test_decode_cert(path)  # type: ignore[attr-defined]
-    except Exception:
-        return {}
-    finally:
-        Path(path).unlink(missing_ok=True)
 
 
 def classify_error(message: str) -> str:
@@ -58,52 +38,81 @@ def classify_error(message: str) -> str:
     return "证书校验失败"
 
 
+def _decode_der(der: bytes) -> dict:
+    if not der:
+        return {}
+    pem = ssl.DER_cert_to_PEM_cert(der)
+    with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False, encoding="ascii") as handle:
+        handle.write(pem)
+        path = handle.name
+    try:
+        return ssl._ssl._test_decode_cert(path)  # type: ignore[attr-defined]
+    except Exception:
+        return {}
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
+def _verified_handshake(host: str, port: int, timeout: float):
+    context = ssl.create_default_context()
+    with socket.create_connection((host, port), timeout=timeout) as raw:
+        with context.wrap_socket(raw, server_hostname=host) as tls:
+            return tls.getpeercert() or {}, tls.version() or "", tls.cipher()
+
+
+def _unverified_probe(host: str, port: int, timeout: float):
+    """证书校验失败时再看一眼：拿到版本、套件和证书内容。"""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    with socket.create_connection((host, port), timeout=timeout) as raw:
+        with context.wrap_socket(raw, server_hostname=host) as tls:
+            der = tls.getpeercert(binary_form=True) or b""
+            return _decode_der(der), tls.version() or "", tls.cipher()
+
+
 def inspect(host: str, port: int, timeout: float = 3.0) -> tuple[list[Finding], TlsInfo]:
     target = f"{host}:{port}"
     info = TlsInfo(errors=[])
     findings: list[Finding] = []
+    cert: dict = {}
 
-    # 1) 正常校验握手：能通过说明证书链与主机名都没问题
     try:
-        context = ssl.create_default_context()
-        with socket.create_connection((host, port), timeout=timeout) as raw:
-            with context.wrap_socket(raw, server_hostname=host) as tls:
-                info.verified = True
-                info.version = tls.version() or ""
-                cipher = tls.cipher()
-                info.cipher = cipher[0] if cipher else ""
+        cert, info.version, cipher = _verified_handshake(host, port, timeout)
+        info.verified = True
+        info.cipher = cipher[0] if cipher else ""
     except ssl.SSLCertVerificationError as exc:
         info.verified = False
-        message = str(exc)
-        reason = classify_error(message)
+        reason = classify_error(str(exc))
+        info.errors = [reason]
         findings.append(
             Finding(
                 code="EXPO-TLS-INVALID",
                 severity=Severity.MEDIUM,
                 target=target,
                 title=f"TLS 证书不可信（{reason}）",
-                evidence=message,
+                evidence=str(exc),
                 fix="使用受信任 CA 签发的证书（如 Let's Encrypt）",
                 category="tls",
             )
         )
-        info.errors = [reason]
+        try:
+            cert, info.version, cipher = _unverified_probe(host, port, timeout)
+            info.cipher = cipher[0] if cipher else ""
+        except (OSError, ssl.SSLError):
+            return findings, info
     except (OSError, ssl.SSLError) as exc:
         info.errors = [str(exc)]
         return findings, info
 
-    # 2) 取证书详情：到期时间、协议版本
-    try:
-        cert = _decode_cert(host, port, timeout)
-        not_after = cert.get("notAfter", "")
-        if not_after:
-            info.not_after = not_after
+    not_after = cert.get("notAfter", "")
+    if not_after:
+        info.not_after = not_after
+        try:
             expiry = ssl.cert_time_to_seconds(not_after)
             days = int((expiry - dt.datetime.now(dt.timezone.utc).timestamp()) // 86400)
             info.days_left = days
-            if days < 0:
-                pass  # 已过期，上面的校验失败里已经报过
-            elif days <= 14:
+            if 0 <= days <= 14:
                 findings.append(
                     Finding(
                         code="EXPO-TLS-EXPIRING",
@@ -115,8 +124,8 @@ def inspect(host: str, port: int, timeout: float = 3.0) -> tuple[list[Finding], 
                         category="tls",
                     )
                 )
-    except Exception as exc:  # 证书详情拿不到不影响主流程
-        info.errors = (info.errors or []) + [f"无法读取证书详情: {exc}"]
+        except (ValueError, OverflowError):
+            info.errors = (info.errors or []) + ["无法解析证书到期时间"]
 
     if info.version in {"TLSv1", "TLSv1.1"}:
         findings.append(
@@ -127,6 +136,19 @@ def inspect(host: str, port: int, timeout: float = 3.0) -> tuple[list[Finding], 
                 title=f"仍支持过时协议 {info.version}",
                 evidence=f"协商结果 {info.version} / {info.cipher}",
                 fix="只允许 TLS 1.2+（如 nginx: ssl_protocols TLSv1.2 TLSv1.3）",
+                category="tls",
+            )
+        )
+
+    if info.cipher and any(marker in info.cipher.upper() for marker in WEAK_CIPHER_MARKERS):
+        findings.append(
+            Finding(
+                code="EXPO-TLS-WEAK-CIPHER",
+                severity=Severity.HIGH,
+                target=target,
+                title="协商到了弱加密套件",
+                evidence=f"cipher={info.cipher}",
+                fix="禁用 RC4/3DES/EXPORT 等弱套件，优先 AEAD（AES-GCM/ChaCha20）",
                 category="tls",
             )
         )
