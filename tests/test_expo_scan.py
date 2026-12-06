@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Expo-scan 测试：不依赖外网，全部离线。"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from expo_scan import targets  # noqa: E402
+from expo_scan.cli import parse_ports  # noqa: E402
+from expo_scan.findings import Finding, Report, Severity  # noqa: E402
+
+
+class TargetTests(unittest.TestCase):
+    def test_parse_plain_host(self):
+        self.assertEqual(targets.parse_target("localhost").display, "localhost")
+
+    def test_parse_host_port(self):
+        target = targets.parse_target("10.0.0.2:8080")
+        self.assertEqual((target.host, target.port), ("10.0.0.2", 8080))
+
+    def test_parse_url(self):
+        target = targets.parse_target("https://example.local:8443/")
+        self.assertEqual((target.host, target.port), ("example.local", 8443))
+
+    def test_parse_ipv6(self):
+        target = targets.parse_target("[::1]:9000")
+        self.assertEqual((target.host, target.port), ("::1", 9000))
+
+    def test_invalid_port(self):
+        with self.assertRaises(targets.TargetError):
+            targets.parse_target("host:99999")
+
+    def test_scope(self):
+        self.assertEqual(targets.describe_scope("127.0.0.1"), "loopback")
+        self.assertEqual(targets.describe_scope("10.1.2.3"), "private")
+        self.assertEqual(targets.describe_scope("8.8.8.8"), "public")
+
+    def test_authorization_required_for_public(self):
+        self.assertTrue(targets.requires_authorization("8.8.8.8"))
+        self.assertFalse(targets.requires_authorization("192.168.1.1"))
+
+
+class PortListTests(unittest.TestCase):
+    def test_ranges(self):
+        self.assertEqual(parse_ports("80,443,8000-8002"), [80, 443, 8000, 8001, 8002])
+
+    def test_dedup_and_sort(self):
+        self.assertEqual(parse_ports("443,80,443"), [80, 443])
+
+    def test_invalid(self):
+        with self.assertRaises(targets.TargetError):
+            parse_ports("abc")
+        with self.assertRaises(targets.TargetError):
+            parse_ports("10-5")
+
+    def test_too_many(self):
+        with self.assertRaises(targets.TargetError):
+            parse_ports("1-600")
+
+
+class FindingsTests(unittest.TestCase):
+    def test_severity_order_and_icon(self):
+        self.assertGreater(Severity.CRITICAL, Severity.HIGH)
+        self.assertEqual(Severity.CRITICAL.label, "CRITICAL")
+
+    def test_report_counts_and_exit_code(self):
+        report = Report(targets=["127.0.0.1"])
+        report.add(Finding("A", Severity.MEDIUM, "t", "m"))
+        self.assertEqual(report.exit_code(), 0)
+        report.add(Finding("B", Severity.HIGH, "t", "h"))
+        self.assertEqual(report.exit_code(), 1)
+        self.assertEqual(report.counts()["HIGH"], 1)
+
+    def test_json_shape(self):
+        report = Report(targets=["127.0.0.1"])
+        report.add(Finding("A", Severity.LOW, "t", "m", evidence="e", fix="f"))
+        payload = report.to_dict()
+        self.assertEqual(payload["tool"], "expo-scan")
+        self.assertEqual(payload["findings"][0]["severity"], "LOW")
+        self.assertIn("summary", payload)
+
+
+class HttpAnalysisTests(unittest.TestCase):
+    def _response(self, body="", headers=None, status=200):
+        from expo_scan.http_checks import HttpResponse
+
+        return HttpResponse(status=status, headers=headers or {}, body=body)
+
+    def test_fingerprint_jupyter(self):
+        from expo_scan.http_checks import fingerprint
+
+        response = self._response("<html><title>Jupyter Notebook</title></html>")
+        name, severity = fingerprint(response)
+        self.assertEqual(name, "Jupyter Notebook")
+        self.assertEqual(severity, Severity.HIGH)
+
+    def test_missing_headers_reported(self):
+        from expo_scan.http_checks import analyze
+
+        findings = analyze("h:80", self._response(headers={"server": "nginx/1.25"}), tls=False, port=80)
+        codes = {f.code for f in findings}
+        self.assertIn("EXPO-HTTP-HEADERS", codes)
+        self.assertIn("EXPO-HTTP-BANNER", codes)
+
+    def test_healthy_response_has_no_findings(self):
+        from expo_scan.http_checks import analyze
+
+        headers = {
+            "content-security-policy": "default-src 'self'",
+            "x-frame-options": "DENY",
+            "x-content-type-options": "nosniff",
+            "referrer-policy": "no-referrer",
+        }
+        findings = analyze("h:80", self._response(headers=headers), tls=False, port=80)
+        self.assertEqual(findings, [])
+
+    def test_directory_listing(self):
+        from expo_scan.http_checks import analyze
+
+        body = "<html><title>Index of /backup</title></html>"
+        findings = analyze("h:80", self._response(body=body), tls=False, port=80)
+        self.assertIn("EXPO-HTTP-DIRLIST", {f.code for f in findings})
+
+    def test_hsts_only_for_https(self):
+        from expo_scan.http_checks import analyze
+
+        findings = analyze("h:443", self._response(headers={}), tls=True, port=443)
+        self.assertIn("EXPO-HTTP-HSTS", {f.code for f in findings})
+
+
+class TlsClassifyTests(unittest.TestCase):
+    def test_expired(self):
+        from expo_scan.tls_checks import classify_error
+
+        self.assertEqual(classify_error("certificate has expired"), "证书已过期")
+
+    def test_hostname(self):
+        from expo_scan.tls_checks import classify_error
+
+        self.assertEqual(classify_error("hostname mismatch"), "证书与域名不匹配")
+
+    def test_self_signed(self):
+        from expo_scan.tls_checks import classify_error
+
+        self.assertEqual(classify_error("self-signed certificate"), "自签名证书")
+
+
+class LocalListenerTests(unittest.TestCase):
+    def test_parses_wildcard_and_loopback(self):
+        from expo_scan.local_exposure import listeners
+
+        sample = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt\n"
+            "   0: 00000000:1F90 00000000:0000 0A 00000000:00000000\n"
+            "   1: 0100007F:1F91 00000000:0000 0A 00000000:00000000\n"
+            "   2: 00000000:0016 00000000:0000 01 00000000:00000000\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tcp").write_text(sample, encoding="utf-8")
+            found = listeners(root)
+        by_port = {item.port: item for item in found}
+        self.assertTrue(by_port[8080].wildcard)
+        self.assertEqual(by_port[8080].address, "0.0.0.0")
+        self.assertFalse(by_port[8081].wildcard)
+        self.assertNotIn(22, by_port)  # 状态不是 LISTEN
+
+    def test_missing_proc_returns_empty(self):
+        from expo_scan.local_exposure import listeners
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(listeners(Path(tmp)), [])
+
+
+class DockerTests(unittest.TestCase):
+    def test_skips_without_docker(self):
+        from expo_scan import docker_checks
+
+        with mock.patch.object(docker_checks.shutil, "which", return_value=None):
+            findings, notes = docker_checks.scan()
+        self.assertEqual(findings, [])
+        self.assertTrue(any("docker" in note for note in notes))
+
+    def test_public_port_and_dangerous_mounts(self):
+        from expo_scan import docker_checks
+
+        ps = json.dumps({"Names": "redis", "Ports": "0.0.0.0:6379->6379/tcp"})
+        inspect = json.dumps(
+            [
+                {
+                    "Name": "/app",
+                    "HostConfig": {"NetworkMode": "host", "Privileged": True},
+                    "Mounts": [
+                        {"Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock"},
+                        {"Source": "/", "Destination": "/host"},
+                    ],
+                }
+            ]
+        )
+        with mock.patch.object(docker_checks.shutil, "which", return_value="/usr/bin/docker"), \
+             mock.patch.object(docker_checks, "_run", side_effect=[ps, "abc123", inspect]):
+            findings, _ = docker_checks.scan()
+        codes = {f.code for f in findings}
+        self.assertIn("EXPO-DOCKER-PUBLIC-PORT", codes)
+        self.assertIn("EXPO-DOCKER-HOSTNET", codes)
+        self.assertIn("EXPO-DOCKER-PRIVILEGED", codes)
+        self.assertIn("EXPO-DOCKER-SOCK", codes)
+        self.assertIn("EXPO-DOCKER-ROOT", codes)
+
+
+class CliTests(unittest.TestCase):
+    def test_public_target_requires_authorization(self):
+        from expo_scan.cli import main
+
+        with mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+            self.assertEqual(main(["8.8.8.8"]), 2)
+
+    def test_invalid_target(self):
+        from expo_scan.cli import main
+
+        with mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+            self.assertEqual(main(["host:abc"]), 2)
+
+    def test_loopback_only_port_is_downgraded(self):
+        from expo_scan import cli
+        from expo_scan.local_exposure import LocalListener
+        from expo_scan.targets import Target
+
+        listeners = [
+            LocalListener(6379, "0.0.0.0", True),
+            LocalListener(8888, "127.0.0.1", False),
+        ]
+        args = cli.build_parser().parse_args(
+            ["127.0.0.1", "--no-docker", "--no-http"]
+        )
+        with mock.patch.object(cli.ports, "scan_ports", return_value=[6379, 8888]), \
+             mock.patch.object(cli.local_exposure, "listeners", return_value=listeners):
+            findings, _ = cli.scan_target(Target("127.0.0.1"), args)
+        by_port = {f.target: f for f in findings}
+        self.assertEqual(by_port["127.0.0.1:6379"].severity, Severity.CRITICAL)
+        self.assertEqual(by_port["127.0.0.1:8888"].severity, Severity.LOW)
+        self.assertIn("监听所有网卡", by_port["127.0.0.1:6379"].evidence)
+
+    def test_json_run_with_mocked_scan(self):
+        from expo_scan import cli
+
+        with mock.patch.object(cli.ports, "scan_ports", return_value=[8080]), \
+             mock.patch.object(cli.http_checks, "fetch") as fetch, \
+             mock.patch("sys.stdout"):
+            fetch.return_value = cli.http_checks.HttpResponse(status=200, headers={}, body="")
+            self.assertEqual(cli.main(["127.0.0.1", "--no-docker", "--json"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
