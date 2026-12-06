@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "expo-scan"
-version = "0.2.0"
+version = "0.3.0"
 description = "暴露面体检：检查你自己的服务与容器的常见暴露风险"
 readme = "README.md"
 requires-python = ">=3.9"

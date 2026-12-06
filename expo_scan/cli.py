@@ -55,8 +55,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="暴露面体检：检查你自己的服务/容器的常见暴露风险。",
     )
     parser.add_argument("targets", nargs="*", default=["127.0.0.1"], help="host、host:port 或 http://host:port")
-    parser.add_argument("--ports", help="逗号分隔，支持 80,443,8000-8010（默认常见端口表）")
-    parser.add_argument("--workers", type=int, default=64, help="并发连接数，默认 64")
+    parser.add_argument("--ports", help="逗号分隔，支持 80,443,8000-8010（默认 65 个常见端口）")
+    parser.add_argument("--full", action="store_true", help="扫描 1-1024 端口（更慢，但能发现冷门服务）")
+    parser.add_argument("--workers", type=int, default=128, help="并发连接数，默认 128")
     parser.add_argument("--timeout", type=float, default=0.6, help="单个端口超时秒数，默认 0.6")
     parser.add_argument("--http-timeout", type=float, default=3.0, help="HTTP/TLS 超时秒数，默认 3")
     parser.add_argument("--json", action="store_true", help="输出 JSON")
@@ -144,13 +145,23 @@ def _check_port(
     return findings, notes
 
 
+def select_ports(target: targets.Target, args) -> list[int]:
+    if target.port:
+        return [target.port]
+    if args.ports:
+        return parse_ports(args.ports)
+    if getattr(args, "full", False):
+        return list(range(1, 1025))
+    return list(ports.DEFAULT_PORTS)
+
+
 def scan_target(target: targets.Target, args) -> tuple[list[Finding], list[str]]:
     findings: list[Finding] = []
     notes: list[str] = []
     scope = targets.describe_scope(target.host)
     notes.append(f"{target.host}（{scope}）")
 
-    chosen = [target.port] if target.port else (parse_ports(args.ports) if args.ports else list(ports.DEFAULT_PORTS))
+    chosen = select_ports(target, args)
     open_ports = ports.scan_ports(target.host, chosen, timeout=args.timeout, workers=args.workers)
     notes.append(f"开放端口: {', '.join(map(str, open_ports)) if open_ports else '无'}")
 

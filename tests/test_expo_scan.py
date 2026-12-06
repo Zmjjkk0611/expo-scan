@@ -262,6 +262,64 @@ class LocalListenerTests(unittest.TestCase):
         finally:
             thread.join(timeout=2)
 
+    def test_parse_lsof(self):
+        from expo_scan.local_exposure import parse_lsof
+
+        sample = (
+            "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n"
+            "python3  1234 user    5u  IPv4 0x1      0t0  TCP *:8080 (LISTEN)\n"
+            "python3  1234 user    6u  IPv6 0x2      0t0  TCP [::1]:8888 (LISTEN)\n"
+        )
+        found = {item.port: item for item in parse_lsof(sample)}
+        self.assertTrue(found[8080].wildcard)
+        self.assertFalse(found[8888].wildcard)
+
+    def test_parse_netstat(self):
+        from expo_scan.local_exposure import parse_netstat
+
+        sample = (
+            "  TCP    0.0.0.0:135    0.0.0.0:0    LISTENING    1234\n"
+            "  TCP    [::]:445       [::]:0       LISTENING    4\n"
+            "  TCP    127.0.0.1:9000 0.0.0.0:0    LISTENING    99\n"
+        )
+        found = {item.port: item for item in parse_netstat(sample)}
+        self.assertTrue(found[135].wildcard)
+        self.assertTrue(found[445].wildcard)
+        self.assertFalse(found[9000].wildcard)
+
+    def test_macos_dispatch(self):
+        from expo_scan import local_exposure
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(local_exposure.sys, "platform", "darwin"), \
+             mock.patch.object(
+                 local_exposure,
+                 "_run",
+                 return_value="python3 1 u 5u IPv4 0x1 0t0 TCP *:8080 (LISTEN)",
+             ):
+            found = local_exposure.listeners(Path(tmp))
+        self.assertEqual([item.port for item in found], [8080])
+
+    def test_windows_dispatch(self):
+        from expo_scan import local_exposure
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(local_exposure.sys, "platform", "win32"), \
+             mock.patch.object(
+                 local_exposure,
+                 "_run",
+                 return_value="  TCP    0.0.0.0:135    0.0.0.0:0    LISTENING    1234",
+             ):
+            found = local_exposure.listeners(Path(tmp))
+        self.assertEqual([item.port for item in found], [135])
+
+    def test_fingerprint_from_cookie(self):
+        from expo_scan.http_checks import HttpResponse, fingerprint
+
+        response = HttpResponse(status=200, headers={}, cookies=["grafana_session=abc"], body="")
+        name, _ = fingerprint(response)
+        self.assertEqual(name, "Grafana")
+
     def test_missing_proc_returns_empty(self):
         from expo_scan.local_exposure import listeners
 
@@ -304,6 +362,22 @@ class DockerTests(unittest.TestCase):
         self.assertIn("EXPO-DOCKER-SOCK", codes)
         self.assertIn("EXPO-DOCKER-ROOT-USER", codes)
         self.assertIn("EXPO-DOCKER-ROOT", codes)
+
+
+class PortSelectionTests(unittest.TestCase):
+    def test_full_selects_1024_ports(self):
+        from expo_scan.cli import build_parser, select_ports
+        from expo_scan.targets import Target
+
+        args = build_parser().parse_args(["127.0.0.1", "--full"])
+        self.assertEqual(len(select_ports(Target("127.0.0.1"), args)), 1024)
+
+    def test_explicit_port_wins(self):
+        from expo_scan.cli import build_parser, select_ports
+        from expo_scan.targets import Target
+
+        args = build_parser().parse_args(["127.0.0.1", "--full"])
+        self.assertEqual(select_ports(Target("127.0.0.1", 8888), args), [8888])
 
 
 class CliTests(unittest.TestCase):

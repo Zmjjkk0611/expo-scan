@@ -30,6 +30,23 @@ FINGERPRINTS: list[tuple[str, str, Severity]] = [
     ("rabbitmq", "RabbitMQ 控制台", Severity.HIGH),
     ("webmin", "Webmin", Severity.CRITICAL),
     ("vault", "Vault", Severity.CRITICAL),
+    ("nextcloud", "Nextcloud", Severity.MEDIUM),
+    ("diskstation", "Synology DSM", Severity.HIGH),
+    ("synology", "Synology DSM", Severity.HIGH),
+    ("qnap", "QNAP 管理界面", Severity.HIGH),
+    ("pi-hole", "Pi-hole", Severity.MEDIUM),
+    ("adguard", "AdGuard Home", Severity.MEDIUM),
+    ("truenas", "TrueNAS", Severity.HIGH),
+    ("proxmox", "Proxmox VE", Severity.HIGH),
+    ("unifi", "UniFi", Severity.MEDIUM),
+    ("gitea", "Gitea", Severity.MEDIUM),
+    ("zabbix", "Zabbix", Severity.HIGH),
+    ("nagios", "Nagios", Severity.HIGH),
+    ("tomcat", "Tomcat 管理界面", Severity.HIGH),
+    ("weblogic", "WebLogic 控制台", Severity.HIGH),
+    ("supervisor", "Supervisor", Severity.HIGH),
+    ("solr", "Solr", Severity.HIGH),
+    ("activemq", "ActiveMQ", Severity.HIGH),
 ]
 
 REQUIRED_HEADERS = {
@@ -46,6 +63,9 @@ DEEP_PATHS: dict[str, tuple[str, Severity, str, str]] = {
     "/server-status": ("server status", Severity.HIGH, "Apache server-status 暴露", "关闭 server-status 或限制来源"),
     "/actuator/env": ("propertysources", Severity.HIGH, "Spring Actuator 环境变量暴露", "关闭或加认证，限制来源"),
     "/phpinfo.php": ("phpinfo", Severity.HIGH, "phpinfo 页面暴露", "删除 phpinfo 文件"),
+    "/.DS_Store": ("bud1", Severity.MEDIUM, ".DS_Store 可被下载", "禁止访问 .DS_Store"),
+    "/debug/pprof/": ("pprof", Severity.HIGH, "Go pprof 调试接口暴露", "关闭 pprof 或限制来源"),
+    "/server-info": ("server settings", Severity.HIGH, "Apache server-info 暴露", "关闭 mod_info 或限制来源"),
 }
 
 
@@ -82,9 +102,18 @@ def fetch(
 
 
 def fingerprint(response: HttpResponse) -> tuple[str, Severity] | None:
+    title = " ".join(re.findall(r"<title[^>]*>(.*?)</title>", response.body, re.I | re.S)[:1])
+    generator = " ".join(
+        re.findall(r'<meta[^>]+name=["\']?generator["\']?[^>]+content=["\']?([^"\'>]+)', response.body, re.I)[:1]
+    )
     haystack = " ".join(
-        [response.headers.get("server", ""), response.headers.get("x-powered-by", "")]
-        + re.findall(r"<title[^>]*>(.*?)</title>", response.body, re.I | re.S)[:1]
+        [
+            response.headers.get("server", ""),
+            response.headers.get("x-powered-by", ""),
+            title,
+            generator,
+            " ".join(response.cookies),
+        ]
     ).lower()
     for keyword, name, severity in FINGERPRINTS:
         if keyword in haystack:

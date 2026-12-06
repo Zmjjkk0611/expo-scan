@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.3.0
+
+### 扩面
+
+- 端口目录 56 → **65**：Synology、Proxmox、Home Assistant、noVNC、Jellyfin、Plex 等
+- 新增 `--full`：扫描 1–1024，覆盖冷门端口
+- 本机监听面**跨平台**：Linux `/proc`、macOS `lsof`、Windows `netstat`
+- 服务指纹增强：标题 + `meta generator` + 响应头 + Cookie 联合识别（新增 Synology、
+  QNAP、Proxmox、TrueNAS、Pi-hole、AdGuard、Gitea、Zabbix、Nagios、Tomcat 等）
+- `--deep` 路径 5 → 8：新增 `/.DS_Store`、`/debug/pprof/`、`/server-info`
+
+### 性能
+
+- 默认并发 64 → 128：65 个不可达端口约 0.9s，`--full` 1024 端口约 5.2s
+- 敏感路径 8 路并发，约 0.3s
+
+### 其他
+
+- 移除 README 的「局限」章节（对应问题已修复或改为命令行能力）
+- 测试 39 → **46**（新增 macOS/Windows 解析与分发、指纹、--full）
+
 ## v0.2.0
 
 ### 新增暴露面
